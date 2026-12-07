@@ -116,6 +116,7 @@ let sig: Vec<u8> = wallet.sign_and_send(&tx).await?;
 
 ```rust
 let signed: VersionedTransaction = wallet.sign_transaction(&tx).await?;
+let signed_batch: Vec<VersionedTransaction> = wallet.sign_all_transactions(&txs).await?;
 ```
 
 ### Raw bytes escape hatch
@@ -124,6 +125,7 @@ If you already have pre-serialized transaction bytes (e.g. from a backend):
 
 ```rust
 let signed_bytes: Vec<u8> = wallet.sign_transaction_raw(&tx_bytes).await?;
+let signed_batch: Vec<Vec<u8>> = wallet.sign_all_transactions_raw(&tx_slices).await?;
 let submit_sig: Vec<u8> = wallet.sign_and_send_raw(&tx_bytes).await?;
 ```
 
@@ -204,7 +206,6 @@ cd demo && trunk serve
 
 Not yet implemented; contributions welcome:
 
-- `signAllTransactions` (bulk sign)
 - `confirmTransaction` / signature status polling
 - `simulateTransaction` (preflight)
 - Sign-In with Solana (`solana:signIn`)

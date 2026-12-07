@@ -13,8 +13,8 @@ use wasm_bindgen_futures::JsFuture;
 
 use crate::error::{Error, Result};
 use crate::wallet::{
-    Wallet, WalletAccount, FEATURE_CONNECT, FEATURE_DISCONNECT, FEATURE_SIGN_AND_SEND_TRANSACTION,
-    FEATURE_SIGN_MESSAGE, FEATURE_SIGN_TRANSACTION,
+    Wallet, WalletAccount, FEATURE_CONNECT, FEATURE_DISCONNECT, FEATURE_SIGN_ALL_TRANSACTIONS,
+    FEATURE_SIGN_AND_SEND_TRANSACTION, FEATURE_SIGN_MESSAGE, FEATURE_SIGN_TRANSACTION,
 };
 
 fn feature(wallet: &Wallet, id: &'static str) -> Result<JsValue> {
@@ -44,11 +44,11 @@ async fn call_promise(
     arg: &JsValue,
     expected_chain: Option<&str>,
 ) -> Result<JsValue> {
-    let called = method.call1(this, arg).map_err(|e| {
+    let value = method.call1(this, arg).map_err(|e| {
         web_sys::console::error_2(&"[leptos-solana] wallet call threw:".into(), &e);
         Error::from_wallet_error(e, expected_chain)
     })?;
-    let promise: Promise = called
+    let promise: Promise = value
         .dyn_into()
         .map_err(|_| Error::Decode("feature method did not return a Promise".into()))?;
     JsFuture::from(promise).await.map_err(|e| {
@@ -155,6 +155,70 @@ pub async fn sign_transaction(
         .dyn_into()
         .map_err(|_| Error::Decode("signTransaction output missing signedTransaction".into()))?;
     Ok(signed.to_vec())
+}
+
+// ───────────────────── solana:signAllTransactions ──────────────────────
+
+/// Sign multiple serialized transactions (bincode v1 wire format) in a single
+/// wallet prompt via `solana:signAllTransactions`. Returns the signed
+/// transaction bytes in the same order as `transactions`.
+pub async fn sign_all_transactions(
+    wallet: &Wallet,
+    account: &WalletAccount,
+    chain: &str,
+    transactions: &[&[u8]],
+) -> Result<Vec<Vec<u8>>> {
+    let feat = feature(wallet, FEATURE_SIGN_ALL_TRANSACTIONS)?;
+    let sign = method(&feat, "signAllTransactions")?;
+
+    if transactions.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let txs_arr = Array::new_with_length(transactions.len() as u32);
+    for (idx, tx) in transactions.iter().enumerate() {
+        txs_arr.set(idx as u32, Uint8Array::from(*tx).into());
+    }
+
+    let input = Object::new();
+    set(&input, "account", account.unchecked_ref())?;
+    set(&input, "chain", &JsValue::from_str(chain))?;
+    set(&input, "transactions", txs_arr.as_ref())?;
+
+    let output = call_promise(&sign, &feat, &input, Some(chain)).await?;
+    let out_arr: Array = output
+        .dyn_into()
+        .map_err(|_| Error::Decode("signAllTransactions did not return array".into()))?;
+    if out_arr.length() == 0 {
+        return Err(Error::Decode(
+            "signAllTransactions returned empty output array".into(),
+        ));
+    }
+
+    let first = out_arr.get(0);
+    let signed_js = Reflect::get(&first, &"signedTransactions".into())
+        .map_err(|_| Error::Decode("signAllTransactions output[0] is not an object".into()))?;
+    let signed_arr: Array = signed_js.dyn_into().map_err(|_| {
+        Error::Decode("signAllTransactions output missing signedTransactions array".into())
+    })?;
+    if signed_arr.length() as usize != transactions.len() {
+        return Err(Error::Decode(format!(
+            "signAllTransactions returned {} signed transactions for {} inputs",
+            signed_arr.length(),
+            transactions.len()
+        )));
+    }
+
+    let mut signed_txs = Vec::with_capacity(transactions.len());
+    for (idx, item) in signed_arr.iter().enumerate() {
+        let signed: Uint8Array = item.dyn_into().map_err(|_| {
+            Error::Decode(format!(
+                "signAllTransactions signedTransactions[{idx}] is not a Uint8Array"
+            ))
+        })?;
+        signed_txs.push(signed.to_vec());
+    }
+    Ok(signed_txs)
 }
 
 // ──────────────────── solana:signAndSendTransaction ────────────────────
