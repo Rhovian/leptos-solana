@@ -27,7 +27,8 @@ use crate::{features, storage, tx};
 /// - [`account`](Self::account) — the first Solana account exposed after
 ///   [`connect`](Self::connect) succeeds.
 /// - [`chain`](Self::chain) — the chain id passed to the wallet on
-///   [`sign_transaction`](Self::sign_transaction) and
+///   [`sign_transaction`](Self::sign_transaction),
+///   [`sign_all_transactions`](Self::sign_all_transactions), and
 ///   [`sign_and_send`](Self::sign_and_send). Use constants from
 ///   [`crate::wallet`].
 #[derive(Clone)]
@@ -124,6 +125,19 @@ impl WalletContext {
         tx::deserialize(&signed)
     }
 
+    /// Sign multiple [`VersionedTransaction`]s in a single wallet prompt
+    /// without submitting. Returns the fully-signed transactions in the same
+    /// order.
+    pub async fn sign_all_transactions(
+        &self,
+        txs: &[VersionedTransaction],
+    ) -> Result<Vec<VersionedTransaction>> {
+        let serialized: Vec<Vec<u8>> = txs.iter().map(tx::serialize).collect::<Result<Vec<_>>>()?;
+        let slices: Vec<&[u8]> = serialized.iter().map(Vec::as_slice).collect();
+        let signed = self.sign_all_transactions_raw(&slices).await?;
+        signed.iter().map(|bytes| tx::deserialize(bytes)).collect()
+    }
+
     /// Sign and submit a [`VersionedTransaction`] through the wallet's own
     /// RPC. Returns the 64-byte transaction signature (bs58 for display).
     pub async fn sign_and_send(&self, transaction: &VersionedTransaction) -> Result<Vec<u8>> {
@@ -136,6 +150,14 @@ impl WalletContext {
         let (wallet, account) = self.wallet_account()?;
         let chain = self.chain.get_untracked();
         features::sign_transaction(&wallet, &account, &chain, tx_bytes).await
+    }
+
+    /// Escape hatch: sign multiple pre-serialized transactions in a single
+    /// wallet prompt.
+    pub async fn sign_all_transactions_raw(&self, txs: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
+        let (wallet, account) = self.wallet_account()?;
+        let chain = self.chain.get_untracked();
+        features::sign_all_transactions(&wallet, &account, &chain, txs).await
     }
 
     /// Escape hatch: sign + send pre-serialized transaction bytes.
