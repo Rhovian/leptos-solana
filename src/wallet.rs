@@ -73,6 +73,7 @@ pub const FEATURE_DISCONNECT: &str = "standard:disconnect";
 pub const FEATURE_EVENTS: &str = "standard:events";
 pub const FEATURE_SIGN_MESSAGE: &str = "solana:signMessage";
 pub const FEATURE_SIGN_TRANSACTION: &str = "solana:signTransaction";
+pub const FEATURE_SIGN_ALL_TRANSACTIONS: &str = "solana:signAllTransactions";
 pub const FEATURE_SIGN_AND_SEND_TRANSACTION: &str = "solana:signAndSendTransaction";
 pub const FEATURE_SIGN_IN: &str = "solana:signIn";
 

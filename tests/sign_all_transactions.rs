@@ -3,8 +3,8 @@ use leptos::prelude::Owner;
 use leptos_solana::features;
 use leptos_solana::prelude::*;
 use leptos_solana::wallet::{
-    CHAIN_DEVNET, CHAIN_MAINNET, FEATURE_CONNECT, FEATURE_SIGN_AND_SEND_TRANSACTION,
-    FEATURE_SIGN_TRANSACTION,
+    CHAIN_DEVNET, CHAIN_MAINNET, FEATURE_CONNECT, FEATURE_SIGN_ALL_TRANSACTIONS,
+    FEATURE_SIGN_AND_SEND_TRANSACTION, FEATURE_SIGN_TRANSACTION,
 };
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_test::*;
@@ -34,10 +34,14 @@ fn make_account(pubkey: &[u8; 32], chain: &str) -> WalletAccount {
 }
 
 /// Build a mock Wallet Standard `Wallet` with `standard:connect` and an
-/// optional `solana:signTransaction` implementation.
+/// optional `solana:signAllTransactions` implementation.
 ///
-/// `sign_body` is the body of a JS function `(featureObj, state)` that must
-/// return the `signTransaction` function to attach to `featureObj`.
+/// `sign_factory_body` is the body of a JS function `(featureObj, state)` that
+/// must return the `signAllTransactions` function to attach to `featureObj`.
+/// When `None`, the wallet exposes `solana:signTransaction` and
+/// `solana:signAndSendTransaction` without `solana:signAllTransactions` so
+/// tests can verify `MissingFeature("solana:signAllTransactions")` with no
+/// fallback.
 /// Returns `(wallet, feature_obj_or_null, state_obj)`.
 fn make_mock_wallet(
     account: &WalletAccount,
@@ -69,12 +73,33 @@ fn make_mock_wallet(
         let sign_fn = factory
             .call2(&JsValue::NULL, &sign_feat, &state)
             .expect("sign factory failed");
-        set_prop(&sign_feat, "signTransaction", &sign_fn);
-        set_prop(&features_obj, FEATURE_SIGN_TRANSACTION, &sign_feat);
+        set_prop(&sign_feat, "signAllTransactions", &sign_fn);
+        set_prop(&features_obj, FEATURE_SIGN_ALL_TRANSACTIONS, &sign_feat);
         sign_feat.into()
     } else {
-        // Expose another Solana feature (signAndSendTransaction) without signTransaction
+        // Expose `solana:signTransaction` (with a callable method) and
+        // `solana:signAndSendTransaction` without `solana:signAllTransactions`
         // to verify no silent fallback happens.
+        let sign_tx_feat = Object::new();
+        set_prop(&sign_tx_feat, "version", &JsValue::from_str("1.0.0"));
+        let fallback_factory = Function::new_with_args(
+            "state",
+            r#"
+            return function() {
+                state.calls.push(Array.from(arguments));
+                const args = Array.from(arguments);
+                return Promise.resolve(args.map((input) => ({
+                    signedTransaction: new Uint8Array(input.transaction),
+                })));
+            };
+            "#,
+        );
+        let fallback_fn = fallback_factory
+            .call1(&JsValue::NULL, &state)
+            .expect("fallback factory failed");
+        set_prop(&sign_tx_feat, "signTransaction", &fallback_fn);
+        set_prop(&features_obj, FEATURE_SIGN_TRANSACTION, &sign_tx_feat);
+
         let send_feat = Object::new();
         set_prop(&send_feat, "version", &JsValue::from_str("1.0.0"));
         set_prop(&features_obj, FEATURE_SIGN_AND_SEND_TRANSACTION, &send_feat);
@@ -98,7 +123,7 @@ fn make_mock_wallet(
 }
 
 #[wasm_bindgen_test]
-async fn single_prompt_variadic_dispatch() {
+async fn single_prompt_bulk_dispatch() {
     let account = make_account(&[7u8; 32], CHAIN_DEVNET);
     let (wallet, _feat, state) = make_mock_wallet(
         &account,
@@ -108,13 +133,14 @@ async fn single_prompt_variadic_dispatch() {
                 state.thisMatches.push(this === featureObj);
                 const args = Array.from(arguments);
                 state.calls.push(args);
-                const outputs = args.map((input, idx) => {
-                    const out = new Uint8Array(input.transaction.length + 1);
+                const input = args[0];
+                const signedTransactions = input.transactions.map((tx, idx) => {
+                    const out = new Uint8Array(tx.length + 1);
                     out[0] = 0xa0 + idx;
-                    out.set(input.transaction, 1);
-                    return { signedTransaction: out };
+                    out.set(tx, 1);
+                    return out;
                 });
-                return Promise.resolve(outputs);
+                return Promise.resolve([{ signedTransactions }]);
             };
             "#,
         ),
@@ -138,7 +164,7 @@ async fn single_prompt_variadic_dispatch() {
         ]
     );
 
-    // Invoked exactly once with `this === feature` and 3 variadic arguments.
+    // Invoked exactly once with `this === feature` and 1 variadic input object.
     let calls: Array = get_prop(&state, "calls").dyn_into().unwrap();
     assert_eq!(calls.length(), 1, "expected a single wallet prompt");
 
@@ -147,36 +173,43 @@ async fn single_prompt_variadic_dispatch() {
     assert_eq!(this_matches.get(0).as_bool(), Some(true));
 
     let first_call_args: Array = calls.get(0).dyn_into().unwrap();
-    assert_eq!(first_call_args.length(), 3);
+    assert_eq!(
+        first_call_args.length(),
+        1,
+        "expected a single input object"
+    );
 
+    let input = first_call_args.get(0);
+    let input_account = get_prop(&input, "account");
+    assert!(
+        Object::is(&input_account, account.unchecked_ref()),
+        "input account mismatch"
+    );
+    assert_eq!(
+        get_prop(&input, "chain").as_string().as_deref(),
+        Some(CHAIN_DEVNET)
+    );
+
+    let txs_arr: Array = get_prop(&input, "transactions").dyn_into().unwrap();
     let expected_txs = [tx0, tx1, tx2];
+    assert_eq!(txs_arr.length() as usize, expected_txs.len());
     for (idx, expected_bytes) in expected_txs.iter().enumerate() {
-        let arg = first_call_args.get(idx as u32);
-        let arg_account = get_prop(&arg, "account");
-        assert!(
-            Object::is(&arg_account, account.unchecked_ref()),
-            "argument {idx} account mismatch"
-        );
-        assert_eq!(
-            get_prop(&arg, "chain").as_string().as_deref(),
-            Some(CHAIN_DEVNET)
-        );
-        let tx_u8: Uint8Array = get_prop(&arg, "transaction").dyn_into().unwrap();
+        let tx_u8: Uint8Array = txs_arr.get(idx as u32).dyn_into().unwrap();
         assert_eq!(tx_u8.to_vec(), *expected_bytes);
     }
 }
 
 #[wasm_bindgen_test]
-async fn missing_feature_returns_err_for_non_empty_and_empty() {
+async fn missing_feature_returns_err_even_when_sign_transaction_present() {
     let account = make_account(&[3u8; 32], CHAIN_DEVNET);
-    let (wallet, _feat, _state) = make_mock_wallet(&account, None);
+    let (wallet, _feat, state) = make_mock_wallet(&account, None);
 
     let err_non_empty =
         features::sign_all_transactions(&wallet, &account, CHAIN_DEVNET, &[&[1u8, 2, 3]])
             .await
             .expect_err("expected MissingFeature for non-empty input");
     assert!(
-        matches!(err_non_empty, Error::MissingFeature(f) if f == FEATURE_SIGN_TRANSACTION),
+        matches!(err_non_empty, Error::MissingFeature(f) if f == FEATURE_SIGN_ALL_TRANSACTIONS),
         "unexpected error: {err_non_empty:?}"
     );
 
@@ -184,8 +217,16 @@ async fn missing_feature_returns_err_for_non_empty_and_empty() {
         .await
         .expect_err("expected MissingFeature for empty input");
     assert!(
-        matches!(err_empty, Error::MissingFeature(f) if f == FEATURE_SIGN_TRANSACTION),
+        matches!(err_empty, Error::MissingFeature(f) if f == FEATURE_SIGN_ALL_TRANSACTIONS),
         "unexpected error: {err_empty:?}"
+    );
+
+    // Ensure `solana:signTransaction` was never called as a fallback.
+    let calls: Array = get_prop(&state, "calls").dyn_into().unwrap();
+    assert_eq!(
+        calls.length(),
+        0,
+        "solana:signTransaction must not be called as fallback"
     );
 }
 
@@ -198,7 +239,7 @@ async fn empty_batch_succeeds_without_invoking_wallet() {
             r#"
             return function() {
                 state.calls.push(Array.from(arguments));
-                return Promise.resolve([]);
+                return Promise.resolve([{ signedTransactions: [] }]);
             };
             "#,
         ),
@@ -306,13 +347,13 @@ async fn error_mapping_rejected_and_sync_throw() {
 async fn malformed_outputs_return_decode_error() {
     let account = make_account(&[6u8; 32], CHAIN_DEVNET);
 
-    // 1. Non-array output
+    // 1. Non-array outer output
     let (wallet_non_array, _, _) = make_mock_wallet(
         &account,
         Some(
             r#"
             return function() {
-                return Promise.resolve({ signedTransaction: new Uint8Array([1]) });
+                return Promise.resolve({ signedTransactions: [new Uint8Array([1])] });
             };
             "#,
         ),
@@ -322,37 +363,30 @@ async fn malformed_outputs_return_decode_error() {
         .expect_err("expected Decode for non-array");
     assert!(matches!(err, Error::Decode(_)), "unexpected error: {err:?}");
 
-    // 2. Truncated array (outputs.len() != transactions.len())
-    let (wallet_truncated, _, _) = make_mock_wallet(
+    // 2. Empty outer array
+    let (wallet_empty_outer, _, _) = make_mock_wallet(
         &account,
         Some(
             r#"
             return function() {
-                return Promise.resolve([{ signedTransaction: new Uint8Array([1]) }]);
+                return Promise.resolve([]);
             };
             "#,
         ),
     );
-    let err = features::sign_all_transactions(
-        &wallet_truncated,
-        &account,
-        CHAIN_DEVNET,
-        &[&[1u8], &[2u8]],
-    )
-    .await
-    .expect_err("expected Decode for truncated array");
+    let err =
+        features::sign_all_transactions(&wallet_empty_outer, &account, CHAIN_DEVNET, &[&[1u8]])
+            .await
+            .expect_err("expected Decode for empty outer array");
     assert!(matches!(err, Error::Decode(_)), "unexpected error: {err:?}");
 
-    // 3. Element missing `signedTransaction`
+    // 3. output[0] missing `signedTransactions`
     let (wallet_missing_field, _, _) = make_mock_wallet(
         &account,
         Some(
             r#"
             return function() {
-                return Promise.resolve([
-                    { signedTransaction: new Uint8Array([1]) },
-                    {}
-                ]);
+                return Promise.resolve([{}]);
             };
             "#,
         ),
@@ -364,7 +398,49 @@ async fn malformed_outputs_return_decode_error() {
         &[&[1u8], &[2u8]],
     )
     .await
-    .expect_err("expected Decode for missing signedTransaction");
+    .expect_err("expected Decode for missing signedTransactions");
+    assert!(matches!(err, Error::Decode(_)), "unexpected error: {err:?}");
+
+    // 4. `signedTransactions` length mismatch
+    let (wallet_truncated, _, _) = make_mock_wallet(
+        &account,
+        Some(
+            r#"
+            return function() {
+                return Promise.resolve([{ signedTransactions: [new Uint8Array([1])] }]);
+            };
+            "#,
+        ),
+    );
+    let err = features::sign_all_transactions(
+        &wallet_truncated,
+        &account,
+        CHAIN_DEVNET,
+        &[&[1u8], &[2u8]],
+    )
+    .await
+    .expect_err("expected Decode for truncated signedTransactions");
+    assert!(matches!(err, Error::Decode(_)), "unexpected error: {err:?}");
+
+    // 5. Element in `signedTransactions` is not a Uint8Array
+    let (wallet_bad_element, _, _) = make_mock_wallet(
+        &account,
+        Some(
+            r#"
+            return function() {
+                return Promise.resolve([{ signedTransactions: [new Uint8Array([1]), {}] }]);
+            };
+            "#,
+        ),
+    );
+    let err = features::sign_all_transactions(
+        &wallet_bad_element,
+        &account,
+        CHAIN_DEVNET,
+        &[&[1u8], &[2u8]],
+    )
+    .await
+    .expect_err("expected Decode for non-Uint8Array element");
     assert!(matches!(err, Error::Decode(_)), "unexpected error: {err:?}");
 }
 
@@ -426,14 +502,15 @@ async fn wallet_context_typed_and_raw_round_trip() {
                 state.thisMatches.push(this === featureObj);
                 const args = Array.from(arguments);
                 state.calls.push(args);
-                const outputs = args.map((input, idx) => {
-                    const out = new Uint8Array(input.transaction);
+                const input = args[0];
+                const signedTransactions = input.transactions.map((tx, idx) => {
+                    const out = new Uint8Array(tx);
                     if (out.length >= 65 && out[0] === 1) {
                         out.fill(idx + 1, 1, 65);
                     }
-                    return { signedTransaction: out };
+                    return out;
                 });
-                return Promise.resolve(outputs);
+                return Promise.resolve([{ signedTransactions }]);
             };
             "#,
         ),
@@ -460,13 +537,14 @@ async fn wallet_context_typed_and_raw_round_trip() {
         "typed bulk sign should make one wallet call"
     );
     let typed_call_args: Array = calls.get(0).dyn_into().unwrap();
-    assert_eq!(typed_call_args.length(), 2);
+    assert_eq!(typed_call_args.length(), 1);
+    let typed_input = typed_call_args.get(0);
     assert_eq!(
-        get_prop(&typed_call_args.get(0), "chain")
-            .as_string()
-            .as_deref(),
+        get_prop(&typed_input, "chain").as_string().as_deref(),
         Some(CHAIN_DEVNET)
     );
+    let typed_txs: Array = get_prop(&typed_input, "transactions").dyn_into().unwrap();
+    assert_eq!(typed_txs.length(), 2);
 
     // 2. Raw round-trip after switching chain.
     ctx.set_chain(CHAIN_MAINNET);
@@ -479,13 +557,14 @@ async fn wallet_context_typed_and_raw_round_trip() {
     let calls: Array = get_prop(&state, "calls").dyn_into().unwrap();
     assert_eq!(calls.length(), 2);
     let raw_call_args: Array = calls.get(1).dyn_into().unwrap();
-    assert_eq!(raw_call_args.length(), 2);
+    assert_eq!(raw_call_args.length(), 1);
+    let raw_input = raw_call_args.get(0);
     assert_eq!(
-        get_prop(&raw_call_args.get(0), "chain")
-            .as_string()
-            .as_deref(),
+        get_prop(&raw_input, "chain").as_string().as_deref(),
         Some(CHAIN_MAINNET)
     );
+    let raw_txs: Array = get_prop(&raw_input, "transactions").dyn_into().unwrap();
+    assert_eq!(raw_txs.length(), 2);
 
     drop(owner);
 }
