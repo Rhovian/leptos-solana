@@ -290,6 +290,36 @@ impl RpcClient {
             .collect()
     }
 
+    /// List an owner's token accounts at confirmed commitment, in server order.
+    pub async fn get_token_accounts_by_owner(
+        &self,
+        owner: &str,
+        filter: TokenAccountsFilter<'_>,
+    ) -> Result<Vec<KeyedAccount>> {
+        self.get_token_accounts_by_owner_with_commitment(
+            owner,
+            filter,
+            CommitmentConfig::confirmed(),
+        )
+        .await
+    }
+
+    /// List an owner's token accounts at the requested commitment.
+    pub async fn get_token_accounts_by_owner_with_commitment(
+        &self,
+        owner: &str,
+        filter: TokenAccountsFilter<'_>,
+        commitment: CommitmentConfig,
+    ) -> Result<Vec<KeyedAccount>> {
+        let result: TokenAccountsResult = self
+            .call(
+                "getTokenAccountsByOwner",
+                token_accounts_params(owner, filter, commitment),
+            )
+            .await?;
+        result.decode()
+    }
+
     /// `getTokenAccountBalance` - balance of a single SPL token account.
     ///
     /// Returns `amount` as a base-10 string in token-side units, plus
@@ -361,6 +391,55 @@ impl RpcClient {
     pub async fn request_airdrop(&self, address: &str, lamports: u64) -> Result<String> {
         self.call("requestAirdrop", json!([address, lamports]))
             .await
+    }
+}
+
+/// Select token accounts by mint address or token program address.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TokenAccountsFilter<'a> {
+    Mint(&'a str),
+    ProgramId(&'a str),
+}
+
+/// An account address paired with its decoded state.
+#[derive(Clone, Debug)]
+pub struct KeyedAccount {
+    pub pubkey: Pubkey,
+    pub account: AccountInfo,
+}
+
+fn token_accounts_params(
+    owner: &str,
+    filter: TokenAccountsFilter<'_>,
+    commitment: CommitmentConfig,
+) -> serde_json::Value {
+    json!([owner, filter, {"commitment": commitment.commitment.to_string(), "encoding": "base64"}])
+}
+
+#[derive(Deserialize)]
+struct TokenAccountsResult {
+    value: Vec<KeyedAccountRaw>,
+}
+
+#[derive(Deserialize)]
+struct KeyedAccountRaw {
+    pubkey: String,
+    account: AccountInfoRaw,
+}
+
+impl TokenAccountsResult {
+    fn decode(self) -> Result<Vec<KeyedAccount>> {
+        self.value
+            .into_iter()
+            .map(|raw| {
+                Ok(KeyedAccount {
+                    pubkey: Pubkey::from_str(&raw.pubkey)
+                        .map_err(|e| Error::Decode(format!("account pubkey: {e}")))?,
+                    account: account_info_from_raw(raw.account)?,
+                })
+            })
+            .collect()
     }
 }
 
@@ -470,4 +549,68 @@ enum RpcResponse<T> {
 struct RpcError {
     code: i64,
     message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_accounts_positional_params() {
+        for (filter, expected) in [
+            (
+                TokenAccountsFilter::Mint("mint-address"),
+                json!({"mint":"mint-address"}),
+            ),
+            (
+                TokenAccountsFilter::ProgramId("program-address"),
+                json!({"programId":"program-address"}),
+            ),
+        ] {
+            assert_eq!(
+                token_accounts_params("owner", filter, CommitmentConfig::finalized()),
+                json!(["owner", expected, {"encoding":"base64","commitment":"finalized"}])
+            );
+        }
+    }
+
+    fn entry(pubkey: &str) -> serde_json::Value {
+        json!({"pubkey":pubkey,"account":{"owner":Pubkey::default().to_string(),
+            "data":["AQID","base64"],"lamports":12,"executable":false,"rentEpoch":42}})
+    }
+
+    fn decode(value: serde_json::Value) -> Result<Vec<KeyedAccount>> {
+        serde_json::from_value::<TokenAccountsResult>(json!({"value":value}))
+            .unwrap()
+            .decode()
+    }
+
+    #[test]
+    fn token_accounts_decode_in_server_order() {
+        let keys = [
+            Pubkey::new_from_array([2; 32]),
+            Pubkey::new_from_array([1; 32]),
+        ];
+        let accounts = decode(json!(keys.map(|key| entry(&key.to_string())))).unwrap();
+        assert_eq!(accounts.len(), keys.len());
+        for (record, key) in accounts.iter().zip(keys) {
+            assert_eq!(record.pubkey, key);
+            assert_eq!(record.account.owner, Pubkey::default());
+            assert_eq!(record.account.data, [1, 2, 3]);
+            assert_eq!(record.account.rent_epoch, 42);
+        }
+    }
+
+    #[test]
+    fn token_accounts_empty() {
+        assert!(decode(json!([])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn token_accounts_invalid_pubkey() {
+        assert!(matches!(
+            decode(json!([entry("invalid!")])),
+            Err(Error::Decode(_))
+        ));
+    }
 }
