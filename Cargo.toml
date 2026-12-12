@@ -26,7 +26,13 @@ crate-type = ["cdylib", "rlib"]
 targets = ["wasm32-unknown-unknown"]
 rustdoc-args = ["--cfg", "docsrs"]
 
+[features]
+anchor = ["dep:sha2", "dep:borsh"]
+
 [dependencies]
+sha2 = { version = "0.10", optional = true }
+borsh = { version = "1", optional = true }
+
 # Leptos (caller picks csr/hydrate/ssr features)
 leptos = "0.8"
 
