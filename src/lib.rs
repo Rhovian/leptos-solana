@@ -118,6 +118,8 @@
 //! - [`error`]      Crate-wide error type.
 //! - [`prelude`]    `use leptos_solana::prelude::*;` brings in everything callers need.
 
+#[cfg(feature = "anchor")]
+pub mod anchor;
 pub mod context;
 pub mod discovery;
 pub mod error;
