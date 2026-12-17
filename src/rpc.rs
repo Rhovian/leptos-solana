@@ -3,13 +3,15 @@
 //! We only implement the methods a client app needs to build, submit, and
 //! confirm transactions — no tokio, no `solana-client`. Extend as needed.
 
-use std::str::FromStr;
+use std::{future::Future, pin::pin, str::FromStr, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use futures_util::future::{select, Either};
 use gloo_net::http::Request;
+use gloo_timers::future::sleep;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use solana_commitment_config::CommitmentConfig;
+use solana_commitment_config::{CommitmentConfig, CommitmentLevel};
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 use wasm_bindgen::JsValue;
@@ -18,7 +20,7 @@ use crate::error::{Error, Result};
 
 /// Minimal Solana JSON-RPC client over `gloo-net::http::Request`.
 ///
-/// Only the methods a browser client needs to build and submit
+/// Only the methods a browser client needs to build, submit, and confirm
 /// transactions are implemented. The private generic `call` helper is
 /// trivial to extend — open a PR or fork if you need more methods.
 ///
@@ -322,6 +324,39 @@ impl RpcClient {
         Ok(resp.value)
     }
 
+    /// Look up recent signatures in input order. Unknown signatures yield `None`.
+    pub async fn get_signature_statuses(
+        &self,
+        sigs: &[&str],
+    ) -> Result<Vec<Option<SignatureStatus>>> {
+        let resp: SignatureStatuses = self.call("getSignatureStatuses", json!([sigs])).await?;
+        Ok(resp.value)
+    }
+
+    /// Check immediately and retry every 500 ms until the requested commitment.
+    /// The timeout includes time spent waiting for RPC responses. Execution
+    /// failures return [`Error::TransactionFailed`] with the original RPC payload.
+    pub async fn confirm_transaction(
+        &self,
+        signature: &str,
+        commitment: CommitmentConfig,
+        timeout: Duration,
+    ) -> Result<()> {
+        if timeout.is_zero() {
+            return Err(Error::Rpc("timeout".into()));
+        }
+        poll_confirmation(
+            commitment,
+            || async {
+                let statuses = self.get_signature_statuses(&[signature]).await?;
+                Ok(statuses.into_iter().next().flatten())
+            },
+            || sleep(Duration::from_millis(500)),
+            sleep(timeout),
+        )
+        .await
+    }
+
     /// `getTransaction` - fetch a landed transaction with execution logs.
     /// Returns `None` if the signature is unknown or has not yet landed.
     ///
@@ -397,6 +432,72 @@ pub struct TokenAccountBalance {
     pub ui_amount_string: String,
 }
 
+/// Execution and commitment information from `getSignatureStatuses`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SignatureStatus {
+    pub slot: u64,
+    /// `None` when the transaction is rooted.
+    pub confirmations: Option<u64>,
+    pub err: Option<serde_json::Value>,
+    #[serde(rename = "confirmationStatus")]
+    pub confirmation_status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SignatureStatuses {
+    value: Vec<Option<SignatureStatus>>,
+}
+
+fn is_confirmed(status: Option<SignatureStatus>, commitment: CommitmentConfig) -> Result<bool> {
+    let Some(status) = status else {
+        return Ok(false);
+    };
+    if let Some(err) = status.err {
+        return Err(Error::TransactionFailed(err));
+    }
+
+    use CommitmentLevel::{Confirmed, Finalized, Processed};
+    let observed = match status.confirmation_status.as_deref() {
+        Some("processed") => Processed,
+        Some("confirmed") => Confirmed,
+        Some("finalized") => Finalized,
+        Some(_) => return Ok(false),
+        // Older nodes require more than one confirmation for confirmed commitment.
+        None => match status.confirmations {
+            None => Finalized,
+            Some(0 | 1) => Processed,
+            Some(_) => Confirmed,
+        },
+    };
+    Ok(match commitment.commitment {
+        Processed => true,
+        Confirmed => matches!(observed, Confirmed | Finalized),
+        Finalized => observed == Finalized,
+    })
+}
+
+async fn poll_confirmation<L, D>(
+    commitment: CommitmentConfig,
+    mut lookup: impl FnMut() -> L,
+    mut delay: impl FnMut() -> D,
+    deadline: impl Future<Output = ()>,
+) -> Result<()>
+where
+    L: Future<Output = Result<Option<SignatureStatus>>>,
+    D: Future<Output = ()>,
+{
+    let polling = async move {
+        while !is_confirmed(lookup().await?, commitment)? {
+            delay().await;
+        }
+        Ok(())
+    };
+    match select(pin!(deadline), pin!(polling)).await {
+        Either::Left(_) => Err(Error::Rpc("timeout".into())),
+        Either::Right((result, _)) => result,
+    }
+}
+
 /// Subset of `getTransaction` response useful for debugging - slot,
 /// timing, fee, log messages, and a top-level error if execution failed.
 /// The full `transaction` and `inner_instructions` are intentionally
@@ -470,4 +571,163 @@ enum RpcResponse<T> {
 struct RpcError {
     code: i64,
     message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{pending, ready};
+    use std::task::Poll;
+
+    use futures_util::FutureExt;
+
+    use super::*;
+
+    fn status(level: &str) -> SignatureStatus {
+        SignatureStatus {
+            slot: 10,
+            confirmations: Some(0),
+            err: None,
+            confirmation_status: Some(level.into()),
+        }
+    }
+
+    #[test]
+    fn batch_preserves_order_and_execution_errors() {
+        let error = json!({"InstructionError": [1, {"Custom": 42}]});
+        let response: RpcResponse<SignatureStatuses> = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"context": {"slot": 11}, "value": [
+                null,
+                {"slot": 10, "confirmations": 0, "err": null, "confirmationStatus": "processed"},
+                {"slot": 5, "confirmations": null, "err": null, "confirmationStatus": "finalized"},
+                {"slot": 8, "confirmations": 3, "err": error, "confirmationStatus": "confirmed"}
+            ]}
+        }))
+        .unwrap();
+        let RpcResponse::Ok { result, .. } = response else {
+            panic!("expected signature statuses");
+        };
+        let values = result.value;
+        assert_eq!(values.len(), 4);
+        assert_eq!(values[0], None);
+        assert_eq!(values[1], Some(status("processed")));
+        assert_eq!(
+            values[2],
+            Some(SignatureStatus {
+                slot: 5,
+                confirmations: None,
+                ..status("finalized")
+            })
+        );
+        assert!(matches!(
+            is_confirmed(values[3].clone(), CommitmentConfig::confirmed()),
+            Err(Error::TransactionFailed(payload)) if payload == error
+        ));
+    }
+
+    #[test]
+    fn commitment_matrix() {
+        for (requested, expected) in [
+            (CommitmentConfig::processed(), [true, true, true]),
+            (CommitmentConfig::confirmed(), [false, true, true]),
+            (CommitmentConfig::finalized(), [false, false, true]),
+        ] {
+            let actual = ["processed", "confirmed", "finalized"]
+                .map(|level| is_confirmed(Some(status(level)), requested).unwrap());
+            assert_eq!(actual, expected);
+            assert!(!is_confirmed(None, requested).unwrap());
+            let unknown = SignatureStatus {
+                confirmations: None,
+                ..status("unknown")
+            };
+            assert!(!is_confirmed(Some(unknown), requested).unwrap());
+        }
+    }
+
+    #[test]
+    fn legacy_confirmation_counts() {
+        for (count, expected) in [
+            (Some(0), [true, false, false]),
+            (Some(1), [true, false, false]),
+            (Some(2), [true, true, false]),
+            (None, [true, true, true]),
+        ] {
+            let legacy: SignatureStatus = serde_json::from_value(json!({
+                "slot": 10, "confirmations": count, "err": null
+            }))
+            .unwrap();
+            let actual = [
+                CommitmentConfig::processed(),
+                CommitmentConfig::confirmed(),
+                CommitmentConfig::finalized(),
+            ]
+            .map(|requested| is_confirmed(Some(legacy.clone()), requested).unwrap());
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn polls_immediately_and_delays_only_between_pending_lookups() {
+        let script = [None, Some(status("processed")), Some(status("confirmed"))];
+        let mut replies = script.into_iter();
+        let mut delays = 0;
+        poll_confirmation(
+            CommitmentConfig::confirmed(),
+            || ready(Ok(replies.next().unwrap())),
+            || {
+                delays += 1;
+                ready(())
+            },
+            pending(),
+        )
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+        assert_eq!(delays, 2);
+        assert_eq!(replies.len(), 0);
+    }
+
+    #[test]
+    fn rpc_failure_stops_polling() {
+        let result = poll_confirmation(
+            CommitmentConfig::confirmed(),
+            || ready(Err(Error::Rpc("offline".into()))),
+            pending,
+            pending(),
+        )
+        .now_or_never();
+        assert!(matches!(result, Some(Err(Error::Rpc(msg))) if msg == "offline"));
+    }
+
+    #[test]
+    fn deadline_interrupts_lookup_or_delay() {
+        for stalled_lookup in [true, false] {
+            let mut deadline = [Poll::Pending, Poll::Ready(())].into_iter();
+            let mut polling = pin!(poll_confirmation(
+                CommitmentConfig::confirmed(),
+                || {
+                    if stalled_lookup {
+                        Either::Left(pending())
+                    } else {
+                        Either::Right(ready(Ok(None)))
+                    }
+                },
+                pending,
+                std::future::poll_fn(|_| deadline.next().unwrap()),
+            ));
+            assert!(polling.as_mut().now_or_never().is_none());
+            assert!(matches!(
+                polling.now_or_never(),
+                Some(Err(Error::Rpc(msg))) if msg == "timeout"
+            ));
+        }
+    }
+
+    #[test]
+    fn zero_timeout_skips_browser_calls() {
+        let result = RpcClient::devnet()
+            .confirm_transaction("sig", CommitmentConfig::confirmed(), Duration::ZERO)
+            .now_or_never();
+        assert!(matches!(result, Some(Err(Error::Rpc(msg))) if msg == "timeout"));
+    }
 }

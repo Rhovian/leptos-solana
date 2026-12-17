@@ -65,6 +65,8 @@ bincode = "1.3"
 
 # RPC over fetch
 gloo-net = { version = "0.6", features = ["http"] }
+gloo-timers = { version = "0.3", features = ["futures"] }
+futures-util = "0.3"
 
 # Errors
 thiserror = "2"
