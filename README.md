@@ -49,8 +49,10 @@ Leptos components (see [`demo/`](./demo)).
   `chain`; async methods for `connect` / `sign_*` / `disconnect`.
 - **Auto-reconnect.** Remembers the last wallet via `localStorage` and
   silent-connects on page load.
-- **Minimal JSON-RPC.** `getLatestBlockhash`, `getBalance`, `sendTransaction`
-  over `gloo-net`. No `solana-client`, no `tokio`.
+- **Minimal JSON-RPC.** `getLatestBlockhash`, `getBalance`, `sendTransaction`,
+  and `getSignatureStatuses` over `gloo-net`. `confirm_transaction` polls
+  for the requested commitment with a caller-supplied timeout.
+  No `solana-client`, no `tokio`.
 - **Clean teardown.** `discovery::start` returns a handle that removes the
   event listener on `Drop`; the context ties its lifetime to the Leptos owner.
 - **Tiny dep closure.** Built on Anza's split Solana crates
@@ -84,9 +86,13 @@ fn App() -> impl IntoView {
 }
 ```
 
-### Signing and submitting a transaction
+### Signing, submitting, and confirming a transaction
+
+Add `bs58 = "0.5"` to your dependencies to encode the wallet signature.
+We recommend a 60-second timeout for confirmed commitment.
 
 ```rust
+use std::time::Duration;
 use leptos_solana::prelude::*;
 
 // Build any instruction — here, SystemProgram::transfer by hand (disc 2, u64 LE).
@@ -110,6 +116,12 @@ let msg = Message::new_with_blockhash(&[ix], Some(&from), &blockhash);
 let tx: VersionedTransaction = Transaction::new_unsigned(msg).into();
 
 let sig: Vec<u8> = wallet.sign_and_send(&tx).await?;
+let signature = bs58::encode(sig).into_string();
+rpc.confirm_transaction(
+    &signature,
+    CommitmentConfig::confirmed(),
+    Duration::from_secs(60),
+).await?;
 ```
 
 ### Just signing (no submit)
@@ -205,7 +217,6 @@ cd demo && trunk serve
 Not yet implemented; contributions welcome:
 
 - `signAllTransactions` (bulk sign)
-- `confirmTransaction` / signature status polling
 - `simulateTransaction` (preflight)
 - Sign-In with Solana (`solana:signIn`)
 - Richer RPC surface (`getAccountInfo`, `getTokenAccountsByOwner`, `requestAirdrop`, …)

@@ -72,6 +72,9 @@ pub enum Error {
     #[error("decode: {0}")]
     Decode(String),
 
+    #[error("transaction failed: {0}")]
+    TransactionFailed(serde_json::Value),
+
     #[error("rpc: {0}")]
     Rpc(String),
 
