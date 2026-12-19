@@ -41,7 +41,7 @@ Leptos components (see [`demo/`](./demo)).
   (`wallet-standard:app-ready` + `wallet-standard:register-wallet`). Every
   wallet that registers shows up in a reactive `WalletList` signal.
 - **Typed Solana feature wrappers.** `standard:connect`, `standard:disconnect`,
-  `solana:signMessage`, `solana:signTransaction`, `solana:signAndSendTransaction`.
+  `solana:signIn`, `solana:signMessage`, `solana:signTransaction`, `solana:signAndSendTransaction`.
 - **VersionedTransaction-first.** The wallet-signing API is versioned-only;
   Address Lookup Tables work. Legacy `Transaction` values convert via
   `Into` with identical wire format.
@@ -127,7 +127,30 @@ let signed_bytes: Vec<u8> = wallet.sign_transaction_raw(&tx_bytes).await?;
 let submit_sig: Vec<u8> = wallet.sign_and_send_raw(&tx_bytes).await?;
 ```
 
-### Sign-in message
+### Sign-In with Solana (SIWS)
+
+Select a wallet and fetch a fresh `server_nonce` from your backend. You can
+call `sign_in` before `connect`. It leaves connection state and the saved
+wallet selection unchanged.
+
+```rust
+let proof = wallet.sign_in(SignInInput {
+    domain: Some("example.com".into()),
+    statement: Some("Sign in to Example".into()),
+    uri: Some("https://example.com".into()),
+    nonce: Some(server_nonce),
+    ..Default::default()
+}).await?;
+```
+
+Send `proof.account.public_key().to_vec()`, `proof.signed_message`, and
+`proof.signature` to your backend. Verify the Ed25519 signature over the
+exact returned `signed_message` bytes using the account public key. Parse
+those bytes and check that the address matches the key, the domain matches
+your expected domain, and the nonce matches the unused server-issued nonce
+for this session. Consume the nonce before granting access to prevent replay.
+
+### Sign an arbitrary message
 
 ```rust
 let sig: Vec<u8> = wallet.sign_message(b"Welcome to my dApp").await?;
@@ -207,7 +230,6 @@ Not yet implemented; contributions welcome:
 - `signAllTransactions` (bulk sign)
 - `confirmTransaction` / signature status polling
 - `simulateTransaction` (preflight)
-- Sign-In with Solana (`solana:signIn`)
 - Richer RPC surface (`getAccountInfo`, `getTokenAccountsByOwner`, `requestAirdrop`, …)
 - Error code taxonomy beyond `UserRejected` (wallet locked, wrong chain, insufficient funds, …)
 - Optional feature-gated Anchor discriminator helpers

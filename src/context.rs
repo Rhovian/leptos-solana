@@ -10,6 +10,7 @@ use solana_transaction::versioned::VersionedTransaction;
 
 use crate::discovery::{self, DiscoveryHandle, WalletList};
 use crate::error::Result;
+use crate::features::{SignInInput, SignInOutput};
 use crate::wallet::{Wallet, WalletAccount};
 use crate::{features, storage, tx};
 
@@ -104,6 +105,16 @@ impl WalletContext {
         self.set_account.set(None);
         storage::forget_wallet();
         Ok(())
+    }
+
+    /// Sign in with the selected wallet, even before connecting. This leaves
+    /// the connected account and persisted wallet selection unchanged.
+    pub async fn sign_in(&self, input: SignInInput) -> Result<SignInOutput> {
+        let wallet = self
+            .selected
+            .get_untracked()
+            .ok_or(crate::Error::NoAccount)?;
+        features::sign_in(&wallet, input).await
     }
 
     /// Sign arbitrary message bytes via `solana:signMessage`. Returns the

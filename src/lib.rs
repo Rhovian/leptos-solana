@@ -138,6 +138,7 @@ pub mod prelude {
     pub use crate::context::{provide_wallet_context, use_wallet, WalletContext};
     pub use crate::discovery::WalletList;
     pub use crate::error::{Error, Result};
+    pub use crate::features::{SignInInput, SignInOutput};
     pub use crate::wallet::{Wallet, WalletAccount};
 
     pub use crate::rpc::RpcClient;
