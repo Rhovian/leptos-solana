@@ -12,6 +12,7 @@ use serde_json::json;
 use solana_commitment_config::CommitmentConfig;
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
+use solana_transaction::versioned::VersionedTransaction;
 use wasm_bindgen::JsValue;
 
 use crate::error::{Error, Result};
@@ -125,6 +126,23 @@ impl RpcClient {
             .blockhash
             .parse::<Hash>()
             .map_err(|e| Error::Decode(format!("blockhash: {e}")))
+    }
+
+    /// Simulate a transaction and inspect its execution error and logs before submission.
+    /// For unsigned preflight, let the node supply a recent blockhash:
+    ///
+    /// ```ignore
+    /// let options = SimulateOptions { replace_recent_blockhash: true, ..Default::default() };
+    /// let result = rpc.simulate_transaction(&tx, options).await?;
+    /// ```
+    pub async fn simulate_transaction(
+        &self,
+        tx: &VersionedTransaction,
+        options: SimulateOptions,
+    ) -> Result<SimulationResult> {
+        let params = simulation_params(tx, options)?;
+        let response: SimulationResponse = self.call("simulateTransaction", params).await?;
+        response.value.into_result()
     }
 
     /// Submit a signed, base64-encoded transaction. For the common "wallet
@@ -364,6 +382,98 @@ impl RpcClient {
     }
 }
 
+/// Configuration for transaction simulation. Both flags default to false.
+#[derive(Clone, Debug, Default)]
+pub struct SimulateOptions {
+    pub sig_verify: bool,
+    pub replace_recent_blockhash: bool,
+    pub commitment: Option<CommitmentConfig>,
+}
+
+/// Execution outcome returned by `simulateTransaction`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimulationResult {
+    /// Raw transaction error, if execution failed.
+    pub err: Option<serde_json::Value>,
+    pub logs: Vec<String>,
+    pub units_consumed: Option<u64>,
+    pub return_data: Option<SimulationReturnData>,
+}
+
+/// Bytes returned by a simulated program and the program that produced them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimulationReturnData {
+    pub program_id: Pubkey,
+    pub data: Vec<u8>,
+}
+
+fn simulation_params(
+    tx: &VersionedTransaction,
+    options: SimulateOptions,
+) -> Result<serde_json::Value> {
+    let mut config = json!({
+        "encoding": "base64",
+        "sigVerify": options.sig_verify,
+        "replaceRecentBlockhash": options.replace_recent_blockhash,
+    });
+    if let Some(commitment) = options.commitment {
+        config["commitment"] = json!(commitment.commitment.to_string());
+    }
+    Ok(json!([
+        BASE64_STANDARD.encode(crate::tx::serialize(tx)?),
+        config
+    ]))
+}
+
+#[derive(Deserialize)]
+struct SimulationResponse {
+    value: SimulationValue,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SimulationValue {
+    err: Option<serde_json::Value>,
+    logs: Option<Vec<String>>,
+    units_consumed: Option<u64>,
+    return_data: Option<RawReturnData>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawReturnData {
+    program_id: String,
+    data: (String, String),
+}
+
+impl SimulationValue {
+    fn into_result(self) -> Result<SimulationResult> {
+        let return_data = self
+            .return_data
+            .map(|raw| {
+                let (payload, encoding) = raw.data;
+                if encoding != "base64" {
+                    return Err(Error::Decode(format!(
+                        "unsupported return data encoding: {encoding}"
+                    )));
+                }
+                let program_id = Pubkey::from_str(&raw.program_id)
+                    .map_err(|e| Error::Decode(format!("return data program ID: {e}")))?;
+                let data = BASE64_STANDARD
+                    .decode(payload)
+                    .map_err(|e| Error::Decode(format!("return data: {e}")))?;
+                Ok(SimulationReturnData { program_id, data })
+            })
+            .transpose()?;
+        Ok(SimulationResult {
+            err: self.err,
+            logs: self.logs.unwrap_or_default(),
+            units_consumed: self.units_consumed,
+            return_data,
+        })
+    }
+}
+
 /// Decoded account state returned by `getAccountInfo` / `getMultipleAccounts`.
 #[derive(Clone, Debug)]
 pub struct AccountInfo {
@@ -470,4 +580,98 @@ enum RpcResponse<T> {
 struct RpcError {
     code: i64,
     message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simulation_request_encodes_transaction_and_options() {
+        let tx = VersionedTransaction {
+            signatures: vec![],
+            message: solana_message::VersionedMessage::Legacy(Default::default()),
+        };
+        let defaults =
+            json!({"encoding":"base64","sigVerify":false,"replaceRecentBlockhash":false});
+        let cases = [
+            (SimulateOptions::default(), defaults),
+            (
+                SimulateOptions {
+                    replace_recent_blockhash: true,
+                    commitment: Some(CommitmentConfig::confirmed()),
+                    ..Default::default()
+                },
+                json!({"encoding":"base64","sigVerify":false,"replaceRecentBlockhash":true,"commitment":"confirmed"}),
+            ),
+            (
+                SimulateOptions {
+                    sig_verify: true,
+                    ..Default::default()
+                },
+                json!({"encoding":"base64","sigVerify":true,"replaceRecentBlockhash":false}),
+            ),
+        ];
+        for (options, config) in cases {
+            let params = simulation_params(&tx, options).unwrap();
+            assert_eq!(params.as_array().unwrap().len(), 2);
+            assert_eq!(params[1], config);
+            assert_eq!(
+                BASE64_STANDARD.decode(params[0].as_str().unwrap()).unwrap(),
+                crate::tx::serialize(&tx).unwrap()
+            );
+        }
+    }
+
+    fn convert(value: serde_json::Value) -> Result<SimulationResult> {
+        let response: SimulationResponse =
+            serde_json::from_value(json!({"context":{"slot":1},"value":value})).unwrap();
+        response.value.into_result()
+    }
+
+    #[test]
+    fn simulation_decodes_execution_details() {
+        let program_id = Pubkey::new_from_array([3; 32]);
+        let result = convert(json!({"err":null,"logs":["first","second"],"unitsConsumed":123,
+            "accounts":null,"returnData":{"programId":program_id.to_string(),"data":["AP8=","base64"]}})).unwrap();
+        assert_eq!(result.err, None);
+        assert_eq!(result.logs, ["first", "second"]);
+        assert_eq!(result.units_consumed, Some(123));
+        assert_eq!(
+            result.return_data,
+            Some(SimulationReturnData {
+                program_id,
+                data: vec![0, 255]
+            })
+        );
+    }
+
+    #[test]
+    fn simulation_preserves_execution_error() {
+        let err = json!({"InstructionError":[0,{"Custom":42}]});
+        for value in [
+            json!({"err":err,"logs":null,"returnData":null,"unitsConsumed":null}),
+            json!({"err":err,"logs":null}),
+        ] {
+            let result = convert(value).unwrap();
+            assert_eq!(result.err.as_ref(), Some(&err));
+            assert!(result.logs.is_empty());
+            assert_eq!(result.units_consumed, None);
+            assert_eq!(result.return_data, None);
+        }
+    }
+
+    #[test]
+    fn simulation_rejects_invalid_return_data() {
+        let key = Pubkey::default().to_string();
+        for (program, payload, encoding) in [
+            ("invalid", "AA==", "base64"),
+            (&key, "AA==", "hex"),
+            (&key, "?", "base64"),
+        ] {
+            let result =
+                convert(json!({"returnData":{"programId":program,"data":[payload, encoding]}}));
+            assert!(matches!(result, Err(Error::Decode(_))));
+        }
+    }
 }
